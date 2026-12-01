@@ -92,9 +92,14 @@ class OptimizedFolderWatcher(FileSystemEventHandler):
                             continue
                             
                         with self.lock:
-                            # Skip if already tracked
+                            # Skip if already tracked. Failed files too: a
+                            # 0-byte or unreadable file failed again every 8s
+                            # forever, spamming the console and spawning a 60s
+                            # check thread each time. retry_failed_files() is
+                            # the way back in.
                             if (file_path in self.processed_files or 
-                                file_path in self.pending_files):
+                                file_path in self.pending_files or
+                                file_path in self.failed_files):
                                 continue
                         
                         # New file detected
