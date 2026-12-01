@@ -252,8 +252,12 @@ class OptimizedFolderWatcher(FileSystemEventHandler):
             if last > 0 and os.path.getsize(file_path) == last:
                 print(f"⚠️ No end marker after 60s, uploading anyway: {os.path.basename(file_path)}")
                 return True
-            print(f"⏳ Still being written after 60s (size {last}), will retry when it changes: "
-                  f"{os.path.basename(file_path)}")
+            if last == 0:
+                print(f"🚫 Empty file (0 bytes), skipped until it changes — copy it again from the camera: "
+                      f"{os.path.basename(file_path)}")
+            else:
+                print(f"⏳ Still being written after 60s (size {last}), will retry when it changes: "
+                      f"{os.path.basename(file_path)}")
             return False
         except Exception:
             return False
