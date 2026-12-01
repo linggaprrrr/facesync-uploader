@@ -33,7 +33,15 @@ def process_faces_in_image_optimized(
     """
     start_time = time.time()
     try:
-        img = cv2.imread(file_path)
+        # Decoding a 24MP camera JPEG costs more than the GPU inference, and the
+        # detector shrinks it to 640px anyway. libjpeg decodes at half size ~3x
+        # faster. Only kept when the half image is still big (≥2000px), so faces
+        # keep enough pixels for ArcFace's 112px crop; smaller photos read full.
+        scale = 2
+        img = cv2.imread(file_path, cv2.IMREAD_REDUCED_COLOR_2)
+        if img is None or max(img.shape[:2]) < 2000:
+            scale = 1
+            img = cv2.imread(file_path)
         if img is None:
             logger.error(f"❌ Cannot load image: {file_path}")
             return []
@@ -56,7 +64,8 @@ def process_faces_in_image_optimized(
 
         results = []
         for face in faces:
-            x1, y1, x2, y2 = map(int, face.bbox)
+            # bbox back in full-resolution pixels — the server crops with it
+            x1, y1, x2, y2 = (int(v * scale) for v in face.bbox)
             w, h = x2 - x1, y2 - y1
 
             if w <= 0 or h <= 0:
