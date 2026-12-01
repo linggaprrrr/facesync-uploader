@@ -1,9 +1,13 @@
-"""Compare buffalo_l (current) with buffalo_s on THIS machine's CPU.
+"""Compare buffalo_l (current) with buffalo_m and buffalo_s on THIS machine's CPU.
 
-Answers three questions before switching models:
+buffalo_m = lighter detector, SAME recognition model as buffalo_l.
+buffalo_s = lighter detector + MobileFaceNet (needs every vector re-made).
+
+Answers four questions before switching models:
   1. speed      — ms per photo, photos per second
-  2. detection  — faces found per photo; photos where buffalo_s finds fewer
+  2. detection  — photos where the lighter model finds fewer faces
   3. matching   — does each selfie still find the same photos?
+  4. old vectors — can buffalo_m selfies search the existing buffalo_l vectors?
 
     python bench_face_models.py --photos D:\\bench\\photos --selfies D:\\bench\\selfies
 
@@ -21,7 +25,8 @@ import time
 import cv2
 import numpy as np
 
-MODELS = ("buffalo_l", "buffalo_s")
+MODELS = ("buffalo_l", "buffalo_m", "buffalo_s")
+BASE = MODELS[0]  # current production model
 EXTS = (".jpg", ".jpeg", ".png")
 
 
@@ -95,34 +100,48 @@ def main():
         print(f"{m:10} rata2 {statistics.mean(t):7.0f} ms | median {statistics.median(t):7.0f} ms | "
               f"p95 {t[int(len(t) * .95) - 1]:7.0f} ms | {1000 / statistics.mean(t):5.2f} foto/detik")
 
-    print("\n== 2. DETEKSI WAJAH ==")
-    fl, fs = res["buffalo_l"][1], res["buffalo_s"][1]
-    print(f"total wajah: buffalo_l {sum(map(len, fl.values()))}, buffalo_s {sum(map(len, fs.values()))}")
-    fewer = [(p, len(fl[p]), len(fs[p])) for p in photos if len(fs[p]) < len(fl[p])]
-    print(f"foto di mana buffalo_s menemukan LEBIH SEDIKIT wajah: {len(fewer)} dari {len(photos)}")
-    for p, nl, ns in fewer[:15]:
-        print(f"  {os.path.basename(p)}: {nl} -> {ns}")
+    base_f, base_p = res[BASE][1], res[BASE][2]
 
-    print(f"\n== 3. PENCOCOKAN SELFIE (threshold {a.threshold}) ==")
-    pl, ps = res["buffalo_l"][2], res["buffalo_s"][2]
-    lost = gained = total_l = 0
+    print("\n== 2. DETEKSI WAJAH (dibanding buffalo_l) ==")
+    print("total wajah: " + ", ".join(f"{m} {sum(map(len, res[m][1].values()))}" for m in MODELS))
+    for m in MODELS[1:]:
+        fm = res[m][1]
+        fewer = [(p, len(base_f[p]), len(fm[p])) for p in photos if len(fm[p]) < len(base_f[p])]
+        print(f"{m}: LEBIH SEDIKIT wajah di {len(fewer)} dari {len(photos)} foto")
+        for p, nl, nm in fewer[:10]:
+            print(f"  {os.path.basename(p)}: {nl} -> {nm}")
+
+    print(f"\n== 3. PENCOCOKAN SELFIE (threshold {a.threshold}, dibanding buffalo_l) ==")
+    for m in MODELS[1:]:
+        compare(m, res[m][2], res[m][1], base_p, base_f, selfies, a.threshold)
+
+    # buffalo_m shares buffalo_l's recognition model (w600k_r50). If its selfie
+    # embedding still finds the same photos among buffalo_l's photo embeddings,
+    # the 440k vectors already in Milvus stay valid — no re-embedding.
+    print("\n== 4. VEKTOR LAMA: selfie buffalo_m vs foto buffalo_l (yang sudah ada di Milvus) ==")
+    compare("buffalo_m→l", res["buffalo_m"][2], base_f, base_p, base_f, selfies, a.threshold)
+    print("Hilang ~0 berarti vektor lama tetap bisa dipakai dengan buffalo_m.")
+
+
+def compare(label, probes, faces, base_p, base_f, selfies, threshold):
+    """Per selfie: photos found by `label` vs buffalo_l, at the kiosk threshold."""
+    lost = gained = total = 0
+    print(f"[{label}]")
     for s in selfies:
         name = os.path.basename(s)
-        if s not in pl or s not in ps:
-            print(f"  {name}: wajah tidak terdeteksi oleh {'buffalo_l' if s not in pl else 'buffalo_s'}")
+        if s not in base_p or s not in probes:
+            print(f"  {name}: wajah tidak terdeteksi oleh {'buffalo_l' if s not in base_p else label}")
             continue
-        ml, ms = matches(pl[s], fl, a.threshold), matches(ps[s], fs, a.threshold)
-        total_l += len(ml)
-        lost += len(ml - ms)
-        gained += len(ms - ml)
-        print(f"  {name}: buffalo_l {len(ml)} foto, buffalo_s {len(ms)} foto | "
-              f"hilang {len(ml - ms)}, tambahan {len(ms - ml)}")
-        print(f"      skor tertinggi  l: {best_scores(pl[s], fl)}   s: {best_scores(ps[s], fs)}")
-    if total_l:
-        print(f"\nRingkasan: dari {total_l} foto yang ditemukan buffalo_l, buffalo_s kehilangan {lost} "
-              f"({lost / total_l:.0%}) dan menambah {gained} yang tidak ditemukan buffalo_l.")
-    print("'tambahan' bisa berarti foto benar yang terlewat buffalo_l, atau salah cocok — cek fotonya.")
-
+        ml, mm = matches(base_p[s], base_f, threshold), matches(probes[s], faces, threshold)
+        total += len(ml)
+        lost += len(ml - mm)
+        gained += len(mm - ml)
+        print(f"  {name}: buffalo_l {len(ml)} foto, {label} {len(mm)} foto | "
+              f"hilang {len(ml - mm)}, tambahan {len(mm - ml)}")
+        print(f"      skor tertinggi  l: {best_scores(base_p[s], base_f)}   {label}: {best_scores(probes[s], faces)}")
+    if total:
+        print(f"  Ringkasan {label}: dari {total} foto buffalo_l, hilang {lost} ({lost / total:.0%}), "
+              f"tambahan {gained}. 'tambahan' = foto benar yang terlewat buffalo_l, atau salah cocok.")
 
 if __name__ == "__main__":
     main()
