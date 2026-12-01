@@ -23,6 +23,7 @@ class OptimizedFolderWatcher(FileSystemEventHandler):
         self.processed_files = set()    # Successfully processed files
         self.pending_files = set()      # Currently being processed
         self.failed_files = set()       # Failed processing
+        self.failed_mtime = {}          # mtime at failure — retried only once it changes
         
         # Thread safety
         self.lock = threading.Lock()
@@ -55,6 +56,18 @@ class OptimizedFolderWatcher(FileSystemEventHandler):
                                 
         except Exception as e:
             print(f"❌ Error scanning existing files: {e}")
+
+    @staticmethod
+    def _mtime(file_path):
+        try:
+            return os.path.getmtime(file_path)
+        except OSError:
+            return None
+
+    def _mark_failed(self, file_path):
+        """Caller holds self.lock."""
+        self.failed_files.add(file_path)
+        self.failed_mtime[file_path] = self._mtime(file_path)
 
     def _is_image_file(self, filename):
         """Check if file is an image we should ingest.
@@ -92,14 +105,15 @@ class OptimizedFolderWatcher(FileSystemEventHandler):
                             continue
                             
                         with self.lock:
-                            # Skip if already tracked. Failed files too: a
-                            # 0-byte or unreadable file failed again every 8s
-                            # forever, spamming the console and spawning a 60s
-                            # check thread each time. retry_failed_files() is
-                            # the way back in.
+                            # Skip if already tracked. A failed file is skipped
+                            # until it changes: an unchanged broken file used to
+                            # fail again every 8s forever, but one still being
+                            # synced in (size moving past the 60s check) must be
+                            # retried once more of it has arrived.
                             if (file_path in self.processed_files or 
                                 file_path in self.pending_files or
-                                file_path in self.failed_files):
+                                (file_path in self.failed_files and
+                                 self.failed_mtime.get(file_path) == self._mtime(file_path))):
                                 continue
                         
                         # New file detected
@@ -148,6 +162,7 @@ class OptimizedFolderWatcher(FileSystemEventHandler):
             
             # Mark as pending
             self.pending_files.add(file_path)
+            self.failed_files.discard(file_path)
         
         print(f"⚡ Processing new file from {source}: {os.path.basename(file_path)}")
         
@@ -183,14 +198,14 @@ class OptimizedFolderWatcher(FileSystemEventHandler):
             else:
                 with self.lock:
                     self.pending_files.discard(file_path)
-                    self.failed_files.add(file_path)
+                    self._mark_failed(file_path)
                 
                 print(f"❌ FAST: File failed validation: {os.path.basename(file_path)}")
                 
         except Exception as e:
             with self.lock:
                 self.pending_files.discard(file_path)
-                self.failed_files.add(file_path)
+                self._mark_failed(file_path)
             print(f"❌ FAST: Error processing {os.path.basename(file_path)}: {e}")
 
     def _thorough_process_file(self, file_path, source):
@@ -206,14 +221,14 @@ class OptimizedFolderWatcher(FileSystemEventHandler):
             else:
                 with self.lock:
                     self.pending_files.discard(file_path)
-                    self.failed_files.add(file_path)
+                    self._mark_failed(file_path)
                 
                 print(f"❌ THOROUGH: File failed validation: {os.path.basename(file_path)}")
                 
         except Exception as e:
             with self.lock:
                 self.pending_files.discard(file_path)
-                self.failed_files.add(file_path)
+                self._mark_failed(file_path)
             print(f"❌ THOROUGH: Error processing {os.path.basename(file_path)}: {e}")
 
     def _fast_file_check(self, file_path):
@@ -234,8 +249,12 @@ class OptimizedFolderWatcher(FileSystemEventHandler):
                 last = size
             # ponytail: a JPEG with data after its end marker never passes the
             # trailer check — after 60s of a stable size, take it as finished.
-            print(f"⚠️ No end marker after 60s, uploading anyway: {os.path.basename(file_path)}")
-            return last > 0 and os.path.getsize(file_path) == last
+            if last > 0 and os.path.getsize(file_path) == last:
+                print(f"⚠️ No end marker after 60s, uploading anyway: {os.path.basename(file_path)}")
+                return True
+            print(f"⏳ Still being written after 60s (size {last}), will retry when it changes: "
+                  f"{os.path.basename(file_path)}")
+            return False
         except Exception:
             return False
 
